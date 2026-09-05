@@ -2,7 +2,6 @@
   <img src="banner.png" alt="Charforge" width="100%">
 </p>
 <br/>
-<div align="center">
 
 Simple CLI tool to generate 56-character random alphanumeric strings.
 
@@ -14,5 +13,5 @@ Simple CLI tool to generate 56-character random alphanumeric strings.
 
 ## Usage
 ```bash
-python generator.py
+python charforge.py
 ```
