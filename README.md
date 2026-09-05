@@ -1,4 +1,8 @@
-# Random Hash Generator
+<p align="center">
+  <img src="banner.png" alt="Charforge" width="100%">
+</p>
+<br/>
+<div align="center">
 
 Simple CLI tool to generate 56-character random alphanumeric strings.
 
