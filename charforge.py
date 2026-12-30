@@ -1,11 +1,16 @@
-"""Charforge - lightweight random string, onion, custom and magnet generator."""
+"""Charforge - lightweight random string, Tor v3 onion, custom and magnet generator."""
 
+import base64
+import hashlib
 import os
 import secrets
 import shutil
 import string
 import subprocess
 import sys
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 GREEN = "\033[92m"
 YELLOW = "\033[93m"
@@ -14,14 +19,17 @@ RESET = "\033[0m"
 
 TOTAL_LENGTH = 56
 ALPHANUMERIC = string.ascii_letters + string.digits
-LOWERCASE_ALPHANUMERIC = string.ascii_lowercase + string.digits
+TOR_V3_VERSION = 0x03
+ONION_CHECKSUM_PREFIX = b".onion checksum"
 
 BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.txt")
 
 ONION_DISCLAIMER = (
-    "Charforge generates random .onion-format addresses. Generated addresses are not "
-    "verified, and there is no guarantee that they belong to an existing onion service. "
-    "Use Tor Browser and exercise caution when visiting unknown services."
+    "Charforge generates a fresh, random, structurally valid Tor v3 onion address using "
+    "an Ed25519 key pair. The address is not verified, and there is no guarantee that "
+    "a service exists at it or that it is reachable. Charforge does not connect to Tor "
+    "and does not visit or inspect onion services. Use Tor Browser and exercise caution "
+    "when visiting unknown onion addresses."
 )
 
 MAGNET_DISCLAIMER = (
@@ -67,9 +75,32 @@ def generate_random(length=TOTAL_LENGTH, alphabet=ALPHANUMERIC):
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-def generate_onion(length=TOTAL_LENGTH):
-    """Generate a lowercase alphanumeric .onion-format hostname."""
-    return generate_random(length, LOWERCASE_ALPHANUMERIC) + ".onion"
+def tor_v3_checksum(public_key):
+    """Calculate the two-byte Tor v3 checksum for an Ed25519 public key."""
+    payload = ONION_CHECKSUM_PREFIX + public_key + bytes([TOR_V3_VERSION])
+    return hashlib.sha3_256(payload).digest()[:2]
+
+
+def generate_onion():
+    """Generate a syntactically valid Tor v3 onion address.
+
+    A fresh Ed25519 key pair is generated. The raw 32-byte public key is
+    combined with its SHA-3-256 based checksum and the v3 version byte, and
+    the resulting 35 bytes are Base32-encoded. The address is structurally
+    valid, but no service is guaranteed to exist at it.
+    """
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    del private_key  # Only the public key is needed; never persist the private key.
+
+    # 32-byte key + 2-byte checksum + 1-byte version = 35 bytes = 56 Base32 chars.
+    hostname = base64.b32encode(
+        public_key + tor_v3_checksum(public_key) + bytes([TOR_V3_VERSION])
+    ).decode("ascii").lower().rstrip("=")
+    return f"{hostname}.onion"
 
 
 def generate_custom(prefix):
@@ -217,7 +248,8 @@ def read_line(prompt):
         return None
 
 
-def main():
+def _run():
+    """Run the interactive menu loop."""
     show_banner()
 
     while True:
@@ -266,8 +298,13 @@ def main():
         print()
 
 
-if __name__ == "__main__":
+def main():
+    """Run the Charforge menu, exiting gracefully on EOF or interruption."""
     try:
-        main()
+        _run()
     except KeyboardInterrupt:
         print(f"\n{GREEN}Exiting...{RESET}")
+
+
+if __name__ == "__main__":
+    main()
