@@ -1,0 +1,14 @@
+CHARFORGE ONION HISTORY
+=======================
+
+[2026-12-31 23:36:32]
+
+Address: zinsukijzexainmkhq6ypecqopnyam53g3yap3oikkq6suwuiwmwcfyd.onion
+Format: VALID
+Tor Connection: DISCONNECTED
+Service Status: TOR UNAVAILABLE
+HTTP Response: NONE
+Duration: 4.4 seconds
+
+Result: Tor not available: Tor executable not found. Install Tor or Tor Browser.
+

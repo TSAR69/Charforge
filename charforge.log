@@ -1,0 +1,5 @@
+2026-12-31 23:36:31,728 | INFO | Application startup: onion workflow initiated.
+2026-12-31 23:36:32,129 | INFO | Initialization complete.
+2026-12-31 23:36:32,131 | INFO | Generated onion address: zinsukijzexainmkhq6ypecqopnyam53g3yap3oikkq6suwuiwmwcfyd.onion (valid=True)
+2026-12-31 23:36:32,133 | WARNING | Tor executable not found. Install Tor or Tor Browser.
+2026-12-31 23:36:32,133 | INFO | History record written to D:\Charforge\onion_history.txt
