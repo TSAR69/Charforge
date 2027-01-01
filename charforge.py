@@ -70,9 +70,11 @@ LOG_PATH = BASE_DIR / "charforge.log"
 ONION_DISCLAIMER = (
     "Charforge generates a fresh, random, structurally valid Tor v3 onion address using "
     "an Ed25519 key pair. The address is not verified, and there is no guarantee that "
-    "a service exists at it or that it is reachable. Charforge does not connect to Tor "
-    "and does not visit or inspect onion services. Use Tor Browser and exercise caution "
-    "when visiting unknown onion addresses."
+    "a service exists at it or that it is reachable. When you choose onion generation, "
+    "Charforge may temporarily connect to Tor (existing or a temporary local process) "
+    "to verify the address and route the verification request through Tor. It does not "
+    "deploy or host an onion service. Use Tor Browser and exercise caution when visiting "
+    "unknown onion addresses."
 )
 
 MAGNET_DISCLAIMER = (
@@ -148,6 +150,25 @@ class TorState:
 # ── Helpers ────────────────────────────────────────────────────────────
 
 def _print_plain(value):
+    try:
+        print(value)
+    except UnicodeEncodeError:
+        print(value.encode("ascii", "replace").decode("ascii"))
+
+
+def _can_encode(text):
+    """Return True if the current stdout encoding can represent text."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def _print_safe(value=""):
+    """Print safely, falling back to an ASCII rendering when the console
+    encoding cannot represent characters (e.g. box-drawing on cp1252)."""
     try:
         print(value)
     except UnicodeEncodeError:
@@ -545,7 +566,9 @@ def wait_for_tor_bootstrap(tor_state):
 
     start_time = time.time()
     last_progress = 0
-    animation = _AnimationController()
+    # Use the shared animator so bootstrap progress is the only thing rendered
+    # and no separate animation thread overlaps with the workflow's output.
+    animation = _animator
 
     try:
         for line in iter(tor_state.process.stdout.readline, ""):
@@ -839,28 +862,54 @@ def _run_onion_workflow():
       8. CLEANING UP
       9. COMPLETE
 
-    Returns a dict with the verification result.
+    Returns a dict with the verification result. Workflow state is tracked
+    explicitly in ``result`` (generated_address, address_valid, tor_connected,
+    tor_process, tor_process_owned, service_status, http_status,
+    workflow_error, success). Tor connectivity is never assumed.
     """
+    # Explicit workflow state initialized before the try/except/finally block.
     result = {
-        "address": None,
-        "format_valid": False,
-        "format_reason": "",
+        "generated_address": None,
+        "address_valid": False,
+        "address_reason": "",
         "tor_connected": False,
-        "tor_message": "",
+        "tor_process": None,
+        "tor_process_owned": False,
         "service_status": "TOR UNAVAILABLE",
-        "http_response": "NONE",
+        "http_status": "NONE",
+        "workflow_error": "",
         "duration": 0.0,
         "result_note": "",
+        "success": False,
     }
 
     tor_state = TorState()
     start_time = time.time()
+
+    def _fail(message, service="TOR UNAVAILABLE", http="NONE"):
+        """Record a failure, persist history, and return the result dict."""
+        result["workflow_error"] = message
+        result["service_status"] = service
+        result["http_status"] = http
+        result["result_note"] = message
+        result["success"] = False
+        duration = f"{time.time() - start_time:.1f}"
+        save_history(
+            result["generated_address"] or "N/A",
+            "VALID" if result["address_valid"] else "INVALID",
+            "CONNECTED" if result["tor_connected"] else "DISCONNECTED",
+            service, http, duration, message,
+        )
+        if not tor_state.existing_tor:
+            stop_temporary_tor(tor_state)
+        return result
 
     try:
         # ── Privacy disclaimer ──
         if not show_tor_privacy_disclaimer():
             show_warning("Tor verification cancelled by user.")
             result["result_note"] = "Tor verification cancelled by user."
+            result["success"] = False
             return result
 
         # ── 1. INITIALIZING ──
@@ -877,175 +926,179 @@ def _run_onion_workflow():
         address = generate_onion()
         _animator.stop()
         is_valid, reason = validate_onion_address(address)
-        result["address"] = address
-        result["format_valid"] = is_valid
-        result["format_reason"] = reason
+        result["generated_address"] = address
+        result["address_valid"] = is_valid
+        result["address_reason"] = reason
         show_success(f"GENERATING ............... DONE  ({address})")
         logger.info("Generated onion address: %s (valid=%s)", address, is_valid)
 
         if not is_valid:
+            _animator.stop()
             show_error(f"Address validation failed: {reason}")
-            result["service_status"] = "INVALID ADDRESS"
-            result["result_note"] = f"Invalid address: {reason}"
-            return result
+            return _fail(
+                f"Invalid address: {reason}",
+                service="INVALID ADDRESS",
+                http="NONE",
+            )
 
         # ── 3. TORRING ──
-        animate_status("TORRING — checking Tor installation", mode="spinner")
+        animate_status("TORRING - checking Tor installation", mode="spinner")
         tor_found, tor_path, tor_msg = detect_tor_installation()
         if not tor_found:
             _animator.stop()
             show_error(f"TORRING .................. {tor_msg}")
-            result["tor_message"] = tor_msg
-            result["result_note"] = f"Tor not available: {tor_msg}"
-            duration = f"{time.time() - start_time:.1f}"
-            save_history(
-                address, "VALID", "DISCONNECTED", "TOR UNAVAILABLE",
-                "NONE", duration, result["result_note"],
-            )
-            return result
+            return _fail(tor_msg)
 
         # Check for existing verified Tor
-        animate_status("TORRING — checking existing Tor endpoint", mode="spinner")
+        animate_status("TORRING - checking existing Tor endpoint", mode="spinner")
         existing_verified, existing_port, existing_msg = detect_existing_tor()
         if existing_verified:
             tor_state.socks_port = existing_port
             tor_state.existing_tor = True
             tor_state.verified = True
+            result["tor_process_owned"] = False
+            result["tor_process"] = None
             _animator.stop()
             show_success(f"TORRING .................. REUSED  (port {existing_port})")
             logger.info("Reusing existing Tor on port %d", existing_port)
         else:
             _animator.stop()
             show_warning(f"TORRING .................. {existing_msg}")
-            # Start temporary Tor
-            animate_status("TORRING — starting temporary Tor", mode="spinner")
+            # Start temporary Tor (owned by Charforge)
+            animate_status("TORRING - starting temporary Tor", mode="spinner")
             started, start_msg = start_temporary_tor(tor_state)
             _animator.stop()
             if not started:
                 show_error(f"TORRING .................. {start_msg}")
-                result["tor_message"] = start_msg
-                result["result_note"] = f"Tor startup failed: {start_msg}"
-                duration = f"{time.time() - start_time:.1f}"
-                save_history(
-                    address, "VALID", "DISCONNECTED", "TOR UNAVAILABLE",
-                    "NONE", duration, result["result_note"],
-                )
-                return result
+                return _fail(f"Tor startup failed: {start_msg}")
+            result["tor_process_owned"] = True
+            result["tor_process"] = tor_state.process
             show_success(f"TORRING .................. STARTED  (port {tor_state.socks_port})")
 
         # ── 4. BOOTSTRAPPING ──
+        # wait_for_tor_bootstrap owns the single animation controller (_animator).
+        # Do not pre-start a separate bootstrap animation here.
         if not tor_state.existing_tor:
-            animate_status("BOOTSTRAPPING TOR", mode="progress")
             boot_ok, boot_msg, boot_pct = wait_for_tor_bootstrap(tor_state)
             if not boot_ok:
                 show_error(f"BOOTSTRAPPING ............ FAILED  ({boot_msg})")
-                result["tor_message"] = boot_msg
-                result["result_note"] = f"Bootstrap failed: {boot_msg}"
-                duration = f"{time.time() - start_time:.1f}"
-                save_history(
-                    address, "VALID", "DISCONNECTED", "TOR UNAVAILABLE",
-                    "NONE", duration, result["result_note"],
-                )
-                stop_temporary_tor(tor_state)
-                return result
+                return _fail(f"Bootstrap failed: {boot_msg}")
             show_success(f"BOOTSTRAPPING ............ DONE  [{boot_pct}%]")
         else:
+            _animator.stop()
             show_success("BOOTSTRAPPING ............ DONE  (existing Tor)")
 
         # ── 5. CONNECTING ──
-        animate_status("CONNECTING — verifying SOCKS5 through Tor", mode="spinner")
+        animate_status("CONNECTING - verifying SOCKS5 through Tor", mode="spinner")
         conn_ok, conn_msg = verify_tor_connection(tor_state)
         _animator.stop()
         if not conn_ok:
             show_error(f"CONNECTING ............... FAILED  ({conn_msg})")
-            result["tor_message"] = conn_msg
-            result["result_note"] = f"Tor verification failed: {conn_msg}"
-            duration = f"{time.time() - start_time:.1f}"
-            save_history(
-                address, "VALID", "DISCONNECTED", "TOR UNAVAILABLE",
-                "NONE", duration, result["result_note"],
-            )
-            if not tor_state.existing_tor:
-                stop_temporary_tor(tor_state)
-            return result
+            return _fail(f"Tor verification failed: {conn_msg}")
         result["tor_connected"] = True
+        tor_state.verified = True
         show_success(f"CONNECTING ............... ESTABLISHED  ({conn_msg})")
 
         # ── 6. VERIFYING ──
-        animate_status("VERIFYING — reaching onion service via Tor", mode="spinner")
-        service_status, http_response, verify_note = verify_onion_service(
+        animate_status("VERIFYING - reaching onion service via Tor", mode="spinner")
+        service_status, http_status, verify_note = verify_onion_service(
             address, tor_state.socks_port
         )
         _animator.stop()
         result["service_status"] = service_status
-        result["http_response"] = http_response
-        show_success(f"VERIFYING ................ {service_status}  ({http_response})")
-        logger.info("Onion verification: %s — %s", service_status, http_response)
+        result["http_status"] = http_status
+        show_success(f"VERIFYING ................ {service_status}  ({http_status})")
+        logger.info("Onion verification: %s - %s", service_status, http_status)
 
         # ── 7. SAVING ──
-        animate_status("SAVING — writing history record", mode="spinner")
-        duration = f"{time.time() - start_time:.1f}"
+        animate_status("SAVING - writing history record", mode="spinner")
         result["duration"] = time.time() - start_time
         if service_status == "VALID AND REACHABLE":
             result_note = (
                 f"Valid v3 address generated and reachable via Tor. "
-                f"HTTP response: {http_response}."
+                f"HTTP response: {http_status}."
             )
+            result["success"] = True
         elif service_status == "VALID BUT UNREACHABLE":
             result_note = (
                 "Valid v3 address generated. Tor connectivity verified, but no "
                 "reachable onion service detected at this address."
             )
+            result["success"] = True  # valid address; service reachability is separate
         elif service_status == "VALID BUT TIMED OUT":
             result_note = (
                 "Valid v3 address generated. Onion service request timed out; "
                 "this does not conclusively prove the service does not exist."
             )
+            result["success"] = True
         elif service_status == "TOR UNAVAILABLE":
             result_note = "Valid v3 address generated. Tor connectivity could not be verified."
+            result["success"] = False
         else:
             result_note = verify_note
+            result["success"] = False
         result["result_note"] = result_note
         save_history(
-            address, "VALID", "CONNECTED" if tor_connected else "DISCONNECTED",
-            service_status, http_response, duration, result_note,
+            result["generated_address"],
+            "VALID" if result["address_valid"] else "INVALID",
+            "CONNECTED" if result["tor_connected"] else "DISCONNECTED",
+            service_status,
+            http_status,
+            f"{result['duration']:.1f}",
+            result_note,
         )
         _animator.stop()
         show_success("SAVING ................... DONE")
 
         # ── 8. CLEANING UP ──
-        animate_status("CLEANING UP — stopping temporary Tor", mode="spinner")
+        animate_status("CLEANING UP - stopping temporary Tor", mode="spinner")
         if not tor_state.existing_tor:
             stop_temporary_tor(tor_state)
         _animator.stop()
         show_success("CLEANING UP .............. DONE")
 
         # ── 9. COMPLETE ──
-        print()
-        print(_colour("═════════════════════════════════════════════════════════", DEEP_VIOLET))
-        print(_colour(f"  COMPLETE  —  Tor v3 onion: {address}", BOLD + LIGHT_VIOLET))
-        print(_colour(f"  Format: valid v3  |  Tor: {'connected' if result['tor_connected'] else 'unavailable'}  |  Service: {service_status}", GREY))
-        print(_colour(f"  Duration: {result['duration']:.1f}s  |  History: {HISTORY_PATH.name}", GREY))
-        print(_colour("══════════════════════════════════════════════════════════", DEEP_VIOLET))
-        print()
+        # Use Unicode-safe printing and ASCII fallback borders so the workflow
+        # never crashes on consoles with limited encodings (e.g. cp1252).
+        box = "═" if _can_encode("═") else "="
+        _print_safe()
+        _print_safe(_colour(box * 65, DEEP_VIOLET))
+        _print_safe(_colour(
+            f"  COMPLETE  -  Tor v3 onion: {result['generated_address']}", BOLD + LIGHT_VIOLET
+        ))
+        _print_safe(_colour(
+            f"  Format: {'valid v3' if result['address_valid'] else 'invalid'}  "
+            f"|  Tor: {'connected' if result['tor_connected'] else 'unavailable'}  "
+            f"|  Service: {result['service_status']}", GREY,
+        ))
+        _print_safe(_colour(
+            f"  Duration: {result['duration']:.1f}s  |  History: {HISTORY_PATH.name}",
+            GREY,
+        ))
+        _print_safe(_colour(box * 65, DEEP_VIOLET))
+        _print_safe()
 
     except KeyboardInterrupt:
         _animator.stop()
         show_error("Workflow interrupted by Ctrl+C.")
         logger.warning("Onion workflow interrupted by user (KeyboardInterrupt).")
+        result["workflow_error"] = "Workflow interrupted by user."
         result["result_note"] = "Workflow interrupted by user."
-        if not tor_state.existing_tor:
-            stop_temporary_tor(tor_state)
+        result["success"] = False
+        # Persist the failure record accurately, then clean up.
+        _fail("Workflow interrupted by user.", service=result["service_status"])
         raise
     except Exception as exc:  # pragma: no cover - defensive
         _animator.stop()
         logger.exception("Unexpected error in onion workflow")
-        show_error(f"Unexpected error: {exc}")
+        result["workflow_error"] = f"Unexpected error: {exc}"
         result["result_note"] = f"Unexpected error: {exc}"
-        if not tor_state.existing_tor:
-            stop_temporary_tor(tor_state)
+        result["success"] = False
+        show_error(f"Unexpected error: {exc}")
+        # Persist history even on unexpected failure, then clean up.
+        _fail(result["workflow_error"])
     finally:
-        # Ensure cleanup even on unexpected paths
+        # Ensure cleanup even on unexpected paths (idempotent).
         if not tor_state.existing_tor and tor_state.process is not None:
             stop_temporary_tor(tor_state)
 
@@ -1142,13 +1195,16 @@ def _run():
         elif choice == "2":
             print(_colour("[+] Generating Tor v3 onion address...", PURPLE))
             workflow_result = _run_onion_workflow()
-            address = workflow_result.get("address")
+            address = workflow_result.get("generated_address")
             if address:
-                present_output(
-                    address,
-                    url="https://" + address,
-                    disclaimer=ONION_DISCLAIMER,
-                )
+                # Clipboard copy is preserved; no contradictory fallback disclaimer.
+                if copy_to_clipboard(address):
+                    print(_colour(f"[{_check_mark()}] Copied to clipboard!", GREEN))
+                else:
+                    print(_colour(
+                        "[!] Clipboard unavailable. Please copy the generated output manually.",
+                        YELLOW,
+                    ))
             print(_colour(workflow_result.get("result_note", ""), GREY))
         elif choice == "3":
             prefix = read_line(_colour(f"{PURPLE}Enter prefix: {RESET}", PURPLE))
